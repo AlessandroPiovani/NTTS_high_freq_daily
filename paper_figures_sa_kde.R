@@ -25,6 +25,10 @@
 #       densità (KDE) delle autocorrelazioni mobili ai ritardi 7, 30 e 365:
 #       grezzo (grigio), SA_CA con calendario base (arancio), SA_CA con
 #       calendario finale (blu)
+#   periodogram_einvoicing, periodogram_electricity, periodogram_both
+#       periodogramma del grezzo (blu) e della destagionalizzata (rosso,
+#       calendario finale), in livelli, con le armoniche settimanali, mensili
+#       (solo fatturazione) e annuali
 #
 # Autocorrelazioni mobili (KDE)
 #   - finestre mobili di window_cycles x ritardo giorni (4 x 7 = 28 giorni,
@@ -136,7 +140,7 @@ load_series <- function(k) {
   dl <- env$daily
   stopifnot(!is.null(d), !is.null(dl), all(dl$Date == d$Date), all(diff(d$Date) == 1))
   lg <- env$log
-
+  
   base_name <- c(einvoicing = "sa_ca_base", electricity = "sa_ca_base_el")[[k]]
   if (exists(base_name, envir = env, inherits = FALSE)) {
     cat(k, ": basic-calendar SA_CA taken from the workspace (", base_name, ")\n", sep = "")
@@ -197,7 +201,7 @@ save_stack <- function(plots, heights, name, w, h) {
   draw <- function() {
     grid::grid.newpage()
     grid::pushViewport(grid::viewport(layout = grid::grid.layout(length(plots), 1,
-                                      heights = grid::unit(heights, "null"))))
+                                                                 heights = grid::unit(heights, "null"))))
     for (i in seq_along(plots))
       print(plots[[i]], vp = grid::viewport(layout.pos.row = i, layout.pos.col = 1))
   }
@@ -286,3 +290,106 @@ for (k in names(series)) {
 
 # 3b) Figura unica: righe = serie, colonne = ritardi
 save_fig(plot_kde(kde_long, grid = TRUE), "kde_both", w = 18, h = 13)
+
+# ------------------------------------------------------------------------------
+# 4) PERIODOGRAMMI: GREZZO VS DESTAGIONALIZZATA
+# ------------------------------------------------------------------------------
+# Come il grafico "8c) Periodogramma: grezzo vs SA" dello script
+# dell'elettricità: spec.pgram del grezzo (blu) e della destagionalizzata
+# (rosso, SA_CA con il calendario finale), in livelli per entrambe le serie
+# (niente log, così risaltano sia i picchi mensili sia quelli settimanali),
+# asse y lineare. Un pannello per serie, legenda comune.
+# Linee di riferimento:
+#   settimanali  tutte le armoniche di 7 giorni fino a 0.5 (1/7, 2/7, 3/7)
+#   mensili      tutte le armoniche di 30.44 giorni fino a 0.5 (1..15),
+#                solo per la fatturazione (l'elettricità non ha effetti nel mese)
+#   annuali      le prime 3 armoniche di 365.24 giorni
+# Scala: la densità spettrale di ogni serie è divisa per 10^k (k = ordine di
+# grandezza del massimo del grezzo) e il fattore è indicato nell'etichetta
+# dell'asse y del suo pannello ("Spectral density (x 10^k)"), così l'asse non
+# ha etichette con dieci zeri. Per questo la figura unica è fatta di due
+# grafici uno sotto l'altro (ognuno con la sua etichetta y), non di facet.
+# Il periodogramma non ammette valori mancanti: eventuali giorni nulli o quasi
+# nulli (sotto un millesimo della mediana) vengono interpolati linearmente.
+pgram_cols <- c("Raw" = "blue", "SA" = "red")
+harm_def <- data.frame(
+  type   = c("Weekly (7 days)", "Monthly (30.4 days)", "Annual (365.2 days, harmonics 1-3)"),
+  colour = c("gray20", "darkred", "gray60"),
+  lty    = c(2, 3, 4))
+harm_freq <- list(
+  "Weekly (7 days)"                         = seq_len(floor(0.5 * 7)) / 7,
+  "Monthly (30.4 days)"                     = seq_len(floor(0.5 * 30.436875)) / 30.436875,
+  "Annual (365.2 days, harmonics 1-3)"  = (1:3) / 365.2425)
+harm_series <- list(einvoicing  = names(harm_freq),                       # tutte
+                    electricity = names(harm_freq)[c(1, 3)])              # senza mensili
+
+clean_for_pgram <- function(x, name) {
+  bad <- is.na(x) | x <= 0 | x < median(x, na.rm = TRUE) * 1e-3
+  if (any(bad)) {
+    cat(name, ": ", sum(bad), " day(s) interpolated for the periodogram\n", sep = "")
+    x[bad] <- approx(which(!bad), x[!bad], xout = which(bad), rule = 2)$y
+  }
+  x
+}
+
+# Etichetta dell'asse y con il fattore di scala (plotmath)
+ylab_pgram <- function(k)
+  if (k == 0) "Spectral density" else parse(text = paste0('"Spectral density"~(""%*%10^', k, ')'))
+
+pgram_list <- lapply(names(series), function(k) {
+  s <- series_info[[k]]; d <- series[[k]]
+  vers <- list("Raw" = d$Raw, "SA" = d$SA_CA_final)
+  sp <- lapply(names(vers), function(v) {
+    x <- clean_for_pgram(vers[[v]], paste(s$label, "-", v))
+    p <- spec.pgram(x, log = "no", plot = FALSE)
+    data.frame(version = v, freq = p$freq, spec = p$spec)
+  })
+  df <- bind_rows(sp)
+  e  <- floor(log10(max(df$spec[df$version == "Raw"])))
+  e  <- if (e >= -1 && e <= 2) 0 else e                  # nessun fattore se non serve
+  df$spec  <- df$spec / 10^e
+  df$panel <- s$label
+  hl <- bind_rows(lapply(harm_series[[k]], function(h) data.frame(type = h, freq = harm_freq[[h]])))
+  hl$panel <- df$panel[1]
+  list(spec = df, harm = hl, exp = e)
+})
+names(pgram_list) <- names(series)
+plot_pgram <- function(k, legend = TRUE, xlab = TRUE) {
+  df <- pgram_list[[k]]$spec %>% mutate(version = factor(version, names(pgram_cols)))
+  hl <- pgram_list[[k]]$harm
+  # in legenda solo i tipi di armoniche disegnati nel pannello
+  hd <- harm_def[harm_def$type %in% hl$type, ]
+  hl$type <- factor(hl$type, hd$type)
+  p <- ggplot(df, aes(freq, spec)) +
+    geom_line(aes(color = version), linewidth = 0.5)
+  # linee di riferimento: un livello per tipo, colore fisso, tipo di linea in legenda
+  for (j in seq_len(nrow(hd))) {
+    hj <- dplyr::filter(hl, type == hd$type[j])
+    if (nrow(hj) > 0)
+      p <- p + geom_vline(data = hj, aes(xintercept = freq, linetype = type),
+                          color = hd$colour[j], linewidth = 0.35)
+  }
+  p <- p +
+    facet_wrap(~ panel) +                                # titolo del pannello = nome della serie
+    scale_color_manual(values = pgram_cols) +
+    scale_linetype_manual(values = setNames(hd$lty, hd$type), drop = FALSE) +
+    scale_x_continuous(limits = c(0, 0.5), expand = c(0.01, 0)) +
+    labs(x = if (xlab) "Frequency" else NULL, y = ylab_pgram(pgram_list[[k]]$exp)) +
+    guides(color    = guide_legend(order = 1, override.aes = list(linewidth = 1.2)),
+           linetype = guide_legend(order = 2, override.aes = list(color = hd$colour, linewidth = 0.6))) +
+    theme_paper() +
+    theme(legend.box = "vertical", legend.spacing.y = unit(0, "cm"),
+          legend.text = element_text(size = base_size - 1))
+  if (!legend) p <- p + theme(legend.position = "none")
+  p
+}
+
+# 4a) Figure singole
+for (k in names(series))
+  save_fig(plot_pgram(k), paste0("periodogram_", k), w = 16, h = 9)
+
+# 4b) Figura unica: fatturazione sopra (con legenda), elettricità sotto, ognuna
+# con la sua scala e la sua etichetta y
+save_stack(list(plot_pgram("einvoicing", xlab = FALSE),
+                plot_pgram("electricity", legend = FALSE)),
+           heights = c(1.3, 1), name = "periodogram_both", w = 16, h = 15)
